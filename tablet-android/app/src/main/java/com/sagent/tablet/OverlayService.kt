@@ -55,6 +55,9 @@ class OverlayService : Service() {
     private var floatingButton: View? = null
     private var cropView: View? = null
     private var answerCard: View? = null
+    private var minimizedTab: View? = null
+    private var lastCroppedJpeg: ByteArray? = null
+    private var activePromptKey: String = "explain"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
@@ -343,16 +346,36 @@ class OverlayService : Service() {
         cropped.compress(Bitmap.CompressFormat.JPEG, 88, baos)
         cropped.recycle()
         val jpegBytes = baos.toByteArray()
+        lastCroppedJpeg = jpegBytes
+        sendCroppedWithMode(jpegBytes, activePromptKey)
+    }
 
+    private fun promptForMode(modeKey: String): String {
         val prefs = getSharedPreferences("sagent_prefs", Context.MODE_PRIVATE)
-        val serverUrl = prefs.getString("server_url", "http://192.168.1.100:8000")!!
-        val prompt = prefs.getString(
+        val defaultExplain = prefs.getString(
             "default_prompt",
             "Explain what is shown in this screenshot clearly and concisely. If it is a problem or equation, solve it step by step.",
         )!!
-        val courseId = prefs.getString("course_id", "")
+        return when (modeKey) {
+            "correct" -> "Check if my work/solution in this screenshot is correct. Point out any mistakes clearly, or confirm if it is completely right."
+            "guide" -> "Don't tell me the final answer. Guide me step by step with hints and leading questions so I can solve it myself."
+            else -> defaultExplain
+        }
+    }
 
-        showAnswerCard("Sending screenshot to Study Agent...")
+    private fun sendCroppedWithMode(jpegBytes: ByteArray, modeKey: String) {
+        activePromptKey = modeKey
+        val prefs = getSharedPreferences("sagent_prefs", Context.MODE_PRIVATE)
+        val serverUrl = prefs.getString("server_url", "http://192.168.1.100:8000")!!
+        val courseId = prefs.getString("course_id", "")
+        val prompt = promptForMode(modeKey)
+        val modeLabel = when (modeKey) {
+            "correct" -> "Correct?"
+            "guide" -> "Guide me"
+            else -> "Explain"
+        }
+
+        showAnswerCard("Thinking ($modeLabel)...", "Study Agent • $modeLabel")
 
         serviceScope.launch {
             val res = SagentClient.askWithScreenshot(
@@ -361,50 +384,128 @@ class OverlayService : Service() {
                 question = prompt,
                 courseId = courseId,
             )
-            val header = if (res.ok && res.model.isNotBlank()) "Study Agent (${res.model})" else "Study Agent"
+            val header = if (res.ok && res.model.isNotBlank()) "$modeLabel • ${res.model}" else "Study Agent • $modeLabel"
             showAnswerCard(res.answer, header)
+        }
+    }
+
+    private fun makeChipButton(label: String, selected: Boolean, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 13f
+            setTextColor(if (selected) Color.WHITE else Color.parseColor("#1E293B"))
+            setPadding(24, 12, 24, 12)
+            background = GradientDrawable().apply {
+                setColor(if (selected) Color.parseColor("#2563EB") else Color.parseColor("#E2E8F0"))
+                cornerRadius = 999f
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                setMargins(0, 0, 12, 0)
+            }
+            setOnClickListener { onClick() }
         }
     }
 
     private fun showAnswerCard(text: String, title: String = "Study Agent") {
         removeAnswerCard()
 
+        val dm = resources.displayMetrics
+        val isLandscape = dm.widthPixels > dm.heightPixels
+        val panelWidth = (dm.widthPixels * if (isLandscape) 0.42f else 0.80f).toInt()
+        val panelHeight = (dm.heightPixels * 0.82f).toInt()
+
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(36, 28, 36, 28)
+            setPadding(24, 20, 24, 20)
             background = GradientDrawable().apply {
                 setColor(Color.parseColor("#F8FAFC"))
-                cornerRadius = 32f
+                cornerRadius = 28f
                 setStroke(3, Color.parseColor("#CBD5E1"))
             }
             elevation = 18f
         }
 
+        val params = WindowManager.LayoutParams(
+            panelWidth,
+            panelHeight,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.END
+            x = 16
+            y = 72
+        }
+
+        // Draggable header bar
         val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(4, 0, 4, 10)
         }
         val titleView = TextView(this).apply {
             this.text = title
-            textSize = 16f
+            textSize = 14f
             setTextColor(Color.parseColor("#0F172A"))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val copyBtn = Button(this).apply {
-            this.text = "Copy"
-            setOnClickListener {
-                val cb = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
-                cb.setPrimaryClip(ClipData.newPlainText("Sagent Answer", text))
-                Toast.makeText(this@OverlayService, "Copied", Toast.LENGTH_SHORT).show()
-            }
+        val copyBtn = makeChipButton("Copy", false) {
+            val cb = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            cb.setPrimaryClip(ClipData.newPlainText("Sagent Answer", text))
+            Toast.makeText(this@OverlayService, "Copied", Toast.LENGTH_SHORT).show()
         }
-        val closeBtn = Button(this).apply {
-            this.text = "Close"
-            setOnClickListener { removeAnswerCard() }
+        val minBtn = makeChipButton("Hide", false) {
+            minimizeAnswerCard()
+        }
+        val closeBtn = makeChipButton("✕", false) {
+            removeAnswerCard()
         }
         headerRow.addView(titleView)
         headerRow.addView(copyBtn)
+        headerRow.addView(minBtn)
         headerRow.addView(closeBtn)
+
+        // Drag the side panel by its title
+        var downX = 0f
+        var downY = 0f
+        var initX = 0
+        var initY = 0
+        titleView.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    initX = params.x
+                    initY = params.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    params.x = initX - (event.rawX - downX).toInt()
+                    params.y = initY + (event.rawY - downY).toInt()
+                    runCatching { windowManager.updateViewLayout(container, params) }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        // Quick prompt preset row: Explain | Correct? | Guide me
+        val promptRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 4, 0, 12)
+        }
+        promptRow.addView(makeChipButton("Explain", activePromptKey == "explain") {
+            lastCroppedJpeg?.let { sendCroppedWithMode(it, "explain") }
+        })
+        promptRow.addView(makeChipButton("Correct?", activePromptKey == "correct") {
+            lastCroppedJpeg?.let { sendCroppedWithMode(it, "correct") }
+        })
+        promptRow.addView(makeChipButton("Guide me", activePromptKey == "guide") {
+            lastCroppedJpeg?.let { sendCroppedWithMode(it, "guide") }
+        })
 
         val webView = WebView(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
@@ -413,7 +514,8 @@ class OverlayService : Service() {
             settings.builtInZoomControls = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                (resources.displayMetrics.heightPixels * 0.48f).toInt().coerceAtLeast(520),
+                0,
+                1f,
             )
             loadDataWithBaseURL(
                 "https://cdn.jsdelivr.net/",
@@ -425,21 +527,53 @@ class OverlayService : Service() {
         }
 
         container.addView(headerRow)
+        container.addView(promptRow)
         container.addView(webView)
-
-        val params = WindowManager.LayoutParams(
-            (resources.displayMetrics.widthPixels * 0.85f).toInt(),
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
-            PixelFormat.TRANSLUCENT,
-        ).apply {
-            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            y = 48
-        }
 
         answerCard = container
         windowManager.addView(container, params)
+    }
+
+    private fun minimizeAnswerCard() {
+        answerCard?.visibility = View.GONE
+        if (minimizedTab != null) return
+
+        val tab = TextView(this).apply {
+            text = "◀ AI"
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            setPadding(28, 22, 24, 22)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#0F172A"))
+                cornerRadii = floatArrayOf(32f, 32f, 0f, 0f, 0f, 0f, 32f, 32f)
+                setStroke(2, Color.parseColor("#38BDF8"))
+            }
+            elevation = 14f
+            setOnClickListener {
+                restoreAnswerCard()
+            }
+        }
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            x = 0
+            y = 0
+        }
+        minimizedTab = tab
+        windowManager.addView(tab, params)
+    }
+
+    private fun restoreAnswerCard() {
+        minimizedTab?.let {
+            runCatching { windowManager.removeView(it) }
+            minimizedTab = null
+        }
+        answerCard?.visibility = View.VISIBLE
     }
 
     private fun buildMarkdownLatexHtml(markdown: String): String {
@@ -548,6 +682,10 @@ class OverlayService : Service() {
     }
 
     private fun removeAnswerCard() {
+        minimizedTab?.let {
+            runCatching { windowManager.removeView(it) }
+            minimizedTab = null
+        }
         answerCard?.let {
             runCatching { windowManager.removeView(it) }
             answerCard = null
