@@ -27,11 +27,12 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.webkit.WebView
 import android.widget.Button
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import org.json.JSONObject
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -405,23 +406,26 @@ class OverlayService : Service() {
         headerRow.addView(copyBtn)
         headerRow.addView(closeBtn)
 
-        val bodyView = TextView(this).apply {
-            this.text = text
-            textSize = 15f
-            setTextColor(Color.parseColor("#1E293B"))
-            setTextIsSelectable(true)
-            setPadding(0, 16, 0, 8)
-        }
-        val scroll = ScrollView(this).apply {
-            addView(bodyView)
+        val webView = WebView(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.builtInZoomControls = false
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                620,
+                (resources.displayMetrics.heightPixels * 0.48f).toInt().coerceAtLeast(520),
+            )
+            loadDataWithBaseURL(
+                "https://cdn.jsdelivr.net/",
+                buildMarkdownLatexHtml(text),
+                "text/html",
+                "utf-8",
+                null,
             )
         }
 
         container.addView(headerRow)
-        container.addView(scroll)
+        container.addView(webView)
 
         val params = WindowManager.LayoutParams(
             (resources.displayMetrics.widthPixels * 0.85f).toInt(),
@@ -436,6 +440,104 @@ class OverlayService : Service() {
 
         answerCard = container
         windowManager.addView(container, params)
+    }
+
+    private fun buildMarkdownLatexHtml(markdown: String): String {
+        val escapedJson = JSONObject.quote(markdown)
+        return """
+            <!doctype html>
+            <html>
+            <head>
+              <meta charset="utf-8" />
+              <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+              <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" />
+              <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+              <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+              <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
+              <style>
+                body {
+                  margin: 10px 4px 16px 4px;
+                  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans SC", sans-serif;
+                  font-size: 16px;
+                  line-height: 1.65;
+                  color: #1e293b;
+                  background: transparent;
+                  word-wrap: break-word;
+                }
+                h1, h2, h3 { color: #0f172a; margin-top: 14px; margin-bottom: 6px; }
+                p { margin: 8px 0; }
+                code {
+                  background: #e2e8f0;
+                  padding: 2px 5px;
+                  border-radius: 5px;
+                  font-size: 0.92em;
+                }
+                pre {
+                  background: #0f172a;
+                  color: #f8fafc;
+                  padding: 12px;
+                  border-radius: 10px;
+                  overflow-x: auto;
+                }
+                pre code { background: transparent; color: inherit; padding: 0; }
+                blockquote {
+                  margin: 8px 0;
+                  padding: 6px 12px;
+                  border-left: 4px solid #3b82f6;
+                  background: #eff6ff;
+                  border-radius: 6px;
+                }
+                .katex-display { overflow-x: auto; overflow-y: hidden; padding: 4px 0; }
+                table { border-collapse: collapse; width: 100%; margin: 10px 0; }
+                th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; }
+                th { background: #f1f5f9; }
+              </style>
+            </head>
+            <body>
+              <div id="content"></div>
+              <script>
+                (function() {
+                  var raw = $escapedJson;
+                  var el = document.getElementById("content");
+                  // Protect math blocks from marked so backslashes/underscores survive intact
+                  var mathStore = [];
+                  function stash(m) {
+                    var idx = mathStore.length;
+                    mathStore.push(m);
+                    return "%%MATH_BLOCK_" + idx + "%%";
+                  }
+                  var protectedText = raw
+                    .replace(/\$\$[\s\S]*?\$\$/g, stash)
+                    .replace(/\\\[[\s\S]*?\\\]/g, stash)
+                    .replace(/\\\([\s\S]*?\\\)/g, stash)
+                    .replace(/\$(?!\s)([^$\n]+?)(?<!\s)\$/g, stash);
+
+                  if (window.marked) {
+                    el.innerHTML = marked.parse(protectedText, { breaks: true });
+                  } else {
+                    el.textContent = raw;
+                  }
+
+                  el.innerHTML = el.innerHTML.replace(/%%MATH_BLOCK_(\d+)%%/g, function(_, i) {
+                    return mathStore[Number(i)];
+                  });
+
+                  if (window.renderMathInElement) {
+                    renderMathInElement(el, {
+                      delimiters: [
+                        { left: "$$", right: "$$", display: true },
+                        { left: "\\[", right: "\\]", display: true },
+                        { left: "\\(", right: "\\)", display: false },
+                        { left: "$", right: "$", display: false }
+                      ],
+                      throwOnError: false
+                    });
+                  }
+                })();
+              </script>
+            </body>
+            </html>
+        """.trimIndent()
     }
 
     private fun removeCropOverlay() {
