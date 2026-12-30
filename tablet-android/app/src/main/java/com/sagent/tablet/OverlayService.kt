@@ -1,0 +1,412 @@
+package com.sagent.tablet
+
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
+import java.io.ByteArrayOutputStream
+import kotlin.math.abs
+
+class OverlayService : Service() {
+
+    companion object {
+        const val EXTRA_RESULT_CODE = "result_code"
+        const val EXTRA_RESULT_DATA = "result_data"
+        private const val CHANNEL_ID = "sagent_overlay_channel"
+        private const val NOTIF_ID = 1001
+    }
+
+    private lateinit var windowManager: WindowManager
+    private var mediaProjection: MediaProjection? = null
+    private var floatingButton: View? = null
+    private var cropView: View? = null
+    private var answerCard: View? = null
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+        startForegroundNotification()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val resultCode = intent?.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+            ?: Activity.RESULT_CANCELED
+        @Suppress("DEPRECATION")
+        val resultData: Intent? = intent?.getParcelableExtra(EXTRA_RESULT_DATA)
+
+        if (resultCode == Activity.RESULT_OK && resultData != null) {
+            val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            mediaProjection?.stop()
+            mediaProjection = mgr.getMediaProjection(resultCode, resultData)
+            showFloatingAskButton()
+        } else {
+            Toast.makeText(this, "Screen capture permission required", Toast.LENGTH_SHORT).show()
+            stopSelf()
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startForegroundNotification() {
+        val mgr = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        val channel = NotificationChannel(
+            CHANNEL_ID,
+            "Sagent Ask AI Overlay",
+            NotificationManager.IMPORTANCE_LOW,
+        )
+        mgr.createNotificationChannel(channel)
+        val notif = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("Sagent Ask AI is active")
+            .setContentText("Tap the floating Ask AI button to capture and ask.")
+            .setSmallIcon(android.R.drawable.ic_menu_search)
+            .build()
+        startForeground(NOTIF_ID, notif)
+    }
+
+    private fun showFloatingAskButton() {
+        if (floatingButton != null) return
+
+        val pill = TextView(this).apply {
+            text = "Ask AI"
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            setPadding(36, 22, 36, 22)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#2563EB"))
+                cornerRadius = 999f
+                setStroke(2, Color.parseColor("#93C5FD"))
+            }
+            elevation = 12f
+        }
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.TOP or Gravity.END
+            x = 24
+            y = 240
+        }
+
+        var downX = 0f
+        var downY = 0f
+        var initX = 0
+        var initY = 0
+        var moved = false
+
+        pill.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    initX = params.x
+                    initY = params.y
+                    moved = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downX).toInt()
+                    val dy = (event.rawY - downY).toInt()
+                    if (abs(dx) > 12 || abs(dy) > 12) moved = true
+                    params.x = initX - dx
+                    params.y = initY + dy
+                    windowManager.updateViewLayout(pill, params)
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!moved) {
+                        beginScreenshotAndCrop()
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        floatingButton = pill
+        windowManager.addView(pill, params)
+    }
+
+    private fun beginScreenshotAndCrop() {
+        removeAnswerCard()
+        floatingButton?.visibility = View.INVISIBLE
+
+        // Give the system a brief moment to hide the floating pill before capturing
+        mainHandler.postDelayed({
+            captureScreen { bitmap ->
+                if (bitmap == null) {
+                    floatingButton?.visibility = View.VISIBLE
+                    Toast.makeText(this, "Could not capture screen", Toast.LENGTH_SHORT).show()
+                    return@captureScreen
+                }
+                showCropOverlay(bitmap)
+            }
+        }, 140)
+    }
+
+    private fun captureScreen(onCaptured: (Bitmap?) -> Unit) {
+        val projection = mediaProjection
+        if (projection == null) {
+            onCaptured(null)
+            return
+        }
+
+        val metrics = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(metrics)
+        val width = metrics.widthPixels
+        val height = metrics.heightPixels
+        val density = metrics.densityDpi
+
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        var virtualDisplay: VirtualDisplay? = null
+
+        var delivered = false
+        reader.setOnImageAvailableListener({ ir ->
+            if (delivered) return@setOnImageAvailableListener
+            val image = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
+            delivered = true
+            try {
+                val plane = image.planes[0]
+                val buffer = plane.buffer
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val rowPadding = rowStride - pixelStride * width
+                val full = Bitmap.createBitmap(
+                    width + rowPadding / pixelStride,
+                    height,
+                    Bitmap.Config.ARGB_8888,
+                )
+                full.copyPixelsFromBuffer(buffer)
+                val clean = Bitmap.createBitmap(full, 0, 0, width, height)
+                full.recycle()
+                mainHandler.post { onCaptured(clean) }
+            } catch (_: Exception) {
+                mainHandler.post { onCaptured(null) }
+            } finally {
+                image.close()
+                virtualDisplay?.release()
+                reader.close()
+            }
+        }, mainHandler)
+
+        virtualDisplay = projection.createVirtualDisplay(
+            "SagentCapture",
+            width,
+            height,
+            density,
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+            reader.surface,
+            null,
+            mainHandler,
+        )
+    }
+
+    private fun showCropOverlay(screenshot: Bitmap) {
+        removeCropOverlay()
+
+        val view = CropOverlayView(
+            context = this,
+            screenshot = screenshot,
+            onRegionSelected = { rect ->
+                removeCropOverlay()
+                floatingButton?.visibility = View.VISIBLE
+                cropAndSend(screenshot, rect)
+            },
+            onCancelled = {
+                removeCropOverlay()
+                screenshot.recycle()
+                floatingButton?.visibility = View.VISIBLE
+            },
+        )
+
+        val params = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.MATCH_PARENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+            PixelFormat.TRANSLUCENT,
+        )
+
+        cropView = view
+        windowManager.addView(view, params)
+    }
+
+    private fun cropAndSend(screenshot: Bitmap, rect: Rect) {
+        val cropped = Bitmap.createBitmap(
+            screenshot,
+            rect.left,
+            rect.top,
+            rect.width(),
+            rect.height(),
+        )
+        screenshot.recycle()
+
+        val baos = ByteArrayOutputStream()
+        cropped.compress(Bitmap.CompressFormat.JPEG, 88, baos)
+        cropped.recycle()
+        val jpegBytes = baos.toByteArray()
+
+        val prefs = getSharedPreferences("sagent_prefs", Context.MODE_PRIVATE)
+        val serverUrl = prefs.getString("server_url", "http://192.168.1.100:8000")!!
+        val prompt = prefs.getString(
+            "default_prompt",
+            "Explain what is shown in this screenshot clearly and concisely. If it is a problem or equation, solve it step by step.",
+        )!!
+        val courseId = prefs.getString("course_id", "")
+
+        showAnswerCard("Sending screenshot to Study Agent...")
+
+        serviceScope.launch {
+            val res = SagentClient.askWithScreenshot(
+                baseUrl = serverUrl,
+                jpegBytes = jpegBytes,
+                question = prompt,
+                courseId = courseId,
+            )
+            val header = if (res.ok && res.model.isNotBlank()) "Study Agent (${res.model})" else "Study Agent"
+            showAnswerCard(res.answer, header)
+        }
+    }
+
+    private fun showAnswerCard(text: String, title: String = "Study Agent") {
+        removeAnswerCard()
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 28, 36, 28)
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#F8FAFC"))
+                cornerRadius = 32f
+                setStroke(3, Color.parseColor("#CBD5E1"))
+            }
+            elevation = 18f
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val titleView = TextView(this).apply {
+            this.text = title
+            textSize = 16f
+            setTextColor(Color.parseColor("#0F172A"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val copyBtn = Button(this).apply {
+            this.text = "Copy"
+            setOnClickListener {
+                val cb = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+                cb.setPrimaryClip(ClipData.newPlainText("Sagent Answer", text))
+                Toast.makeText(this@OverlayService, "Copied", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val closeBtn = Button(this).apply {
+            this.text = "Close"
+            setOnClickListener { removeAnswerCard() }
+        }
+        headerRow.addView(titleView)
+        headerRow.addView(copyBtn)
+        headerRow.addView(closeBtn)
+
+        val bodyView = TextView(this).apply {
+            this.text = text
+            textSize = 15f
+            setTextColor(Color.parseColor("#1E293B"))
+            setTextIsSelectable(true)
+            setPadding(0, 16, 0, 8)
+        }
+        val scroll = ScrollView(this).apply {
+            addView(bodyView)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                620,
+            )
+        }
+
+        container.addView(headerRow)
+        container.addView(scroll)
+
+        val params = WindowManager.LayoutParams(
+            (resources.displayMetrics.widthPixels * 0.85f).toInt(),
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT,
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = 48
+        }
+
+        answerCard = container
+        windowManager.addView(container, params)
+    }
+
+    private fun removeCropOverlay() {
+        cropView?.let {
+            runCatching { windowManager.removeView(it) }
+            cropView = null
+        }
+    }
+
+    private fun removeAnswerCard() {
+        answerCard?.let {
+            runCatching { windowManager.removeView(it) }
+            answerCard = null
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        serviceScope.cancel()
+        removeCropOverlay()
+        removeAnswerCard()
+        floatingButton?.let {
+            runCatching { windowManager.removeView(it) }
+            floatingButton = null
+        }
+        mediaProjection?.stop()
+        mediaProjection = null
+    }
+}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import mimetypes
@@ -17,7 +18,7 @@ import uuid
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, File, UploadFile, HTTPException, Query, Request, status
+from fastapi import FastAPI, File, Form, UploadFile, HTTPException, Query, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -48,6 +49,12 @@ from nano_notebooklm.skills.latex_sanitizer import (
     MAX_LATEX_BYTES,
 )
 from nano_notebooklm.skills import notes_full_course
+from nano_notebooklm.skills.question_inbox import (
+    inbox_view,
+    knowledge_connections,
+    save_question_inbox,
+    sync_question_inbox,
+)
 from nano_notebooklm.kg.extractor import UPLOAD_STAGES, EXTRACTING, KG_STAGE_A, KG_STAGE_B  # fix-all v2 H4: use named constants over bare literals
 from nano_notebooklm import config
 
@@ -766,6 +773,29 @@ class SearchRequest(BaseModel):
         return _strip_nonempty(value, "query")
 
 
+class QuestionInboxResolveRequest(BaseModel):
+    """Resolve all open note markers, or an explicit subset."""
+
+    model_config = {"extra": "forbid"}
+    question_ids: list[str] | None = Field(default=None, max_length=100)
+    force: bool = False
+    user_lang: Literal["zh", "en"] | None = None
+    backend: str | None = Field(default=None, min_length=1, max_length=120)
+
+    @field_validator("question_ids")
+    @classmethod
+    def validate_question_ids(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        for item in value:
+            if not re.fullmatch(r"q_[a-f0-9]{20}", item or ""):
+                raise ValueError("invalid question id")
+            if item not in cleaned:
+                cleaned.append(item)
+        return cleaned
+
+
 class NoteRequest(BaseModel):
     model_config = {"extra": "forbid"}
     course_id: ReqCourseId
@@ -940,6 +970,117 @@ class ExamPrepSubmitRequest(BaseModel):
         return v
 
 
+class DailyPracticeCoursePlanRow(BaseModel):
+    model_config = {"extra": "forbid"}
+    course_id: ReqCourseId
+    display_name: str = Field(..., min_length=1, max_length=120)
+    short_tag: str | None = Field(default=None, max_length=16)
+    daily_minutes: int = Field(30, ge=5, le=180)
+    exam_date: str | None = Field(default=None, max_length=32)
+
+
+class DailyPracticePlanUpdateRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    courses: list[DailyPracticeCoursePlanRow] = Field(..., min_length=1, max_length=12)
+    date: str | None = Field(default=None, max_length=32)
+
+
+class DailyPracticeScopeRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    scope_text: str | None = Field(default=None, max_length=30000)
+    display_name: str | None = Field(default=None, min_length=1, max_length=120)
+    daily_minutes: int | None = Field(default=None, ge=5, le=180)
+    exam_date: str | None = Field(default=None, max_length=32)
+    date: str | None = Field(default=None, max_length=32)
+
+
+class DailyPracticeMockAddRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    title: str | None = Field(default=None, max_length=200)
+    prompt: str = Field(..., min_length=4, max_length=12000)
+    reference_answer: str | None = Field(default="", max_length=12000)
+    source: str | None = Field(default=None, max_length=200)
+    tags: list[str] = Field(default_factory=list, max_length=10)
+    hints: list[str] = Field(default_factory=list, max_length=6)
+    checkpoints: list[str] = Field(default_factory=list, max_length=10)
+    date: str | None = Field(default=None, max_length=32)
+
+
+class DailyPracticeMockParseRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    raw_text: str = Field(..., min_length=10, max_length=40000)
+    source: str | None = Field(default=None, max_length=200)
+    backend: str | None = Field(default=None, min_length=1, max_length=120)
+    date: str | None = Field(default=None, max_length=32)
+
+
+class DailyPracticeGenerateRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    date: str | None = Field(default=None, max_length=32)
+    force: bool = False
+    focus_topic: str | None = Field(default=None, max_length=300)
+    user_lang: Literal["zh", "en"] | None = None
+    backend: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+class DailyPracticeDrillSubmitRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    drill_id: str = Field(..., min_length=1, max_length=64)
+    user_answer: str = Field(default="", max_length=4000)
+    mark_weak: bool = False
+    self_correct: bool | None = None
+    date: str | None = Field(default=None, max_length=32)
+
+
+class DailyPracticeWeaknessFlagRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    concept: str = Field(..., min_length=1, max_length=200)
+    reason: str | None = Field(default=None, max_length=500)
+    source_question: str | None = Field(default=None, max_length=500)
+    date: str | None = Field(default=None, max_length=32)
+
+
+class DailyPracticeCapstoneActionRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    sub_action: Literal["peek_answer", "grade_attempt", "self_rate"]
+    user_attempt: str = Field(default="", max_length=12000)
+    rating: Literal["solved_clean", "solved_shaky", "retry_tomorrow"] | None = None
+    backend: str | None = Field(default=None, min_length=1, max_length=120)
+    date: str | None = Field(default=None, max_length=32)
+
+
+class DailyPracticeRedoActionRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    redo_id: str = Field(..., min_length=1, max_length=64)
+    sub_action: Literal["peek_answer", "grade_attempt", "self_rate"]
+    user_attempt: str = Field(default="", max_length=12000)
+    rating: Literal["solved_clean", "retry_tomorrow"] | None = None
+    backend: str | None = Field(default=None, min_length=1, max_length=120)
+    date: str | None = Field(default=None, max_length=32)
+
+
+class DailyPracticeTimerRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    elapsed_seconds: int | None = Field(default=None, ge=0, le=86400)
+    completed: bool | None = None
+    date: str | None = Field(default=None, max_length=32)
+
+
+class DailyPracticeSyncMaterialsRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    force: bool = False
+    build_vectors: bool = True
+    date: str | None = Field(default=None, max_length=32)
+
+
+class DailyPracticeMasteryRequest(BaseModel):
+    model_config = {"extra": "forbid"}
+    topic_updates: dict[str, Literal["known", "learning", "unknown"]] | None = None
+    custom_known: list[str] | None = Field(default=None, max_length=50)
+    custom_unknown: list[str] | None = Field(default=None, max_length=50)
+    date: str | None = Field(default=None, max_length=32)
+
+
 class MemoryUpdate(BaseModel):
     model_config = {"extra": "forbid"}
     key: str = Field(..., min_length=1, max_length=200)
@@ -1028,8 +1169,8 @@ async def list_courses():
         meta = {}
         if meta_path.exists():
             try:
-                meta = json.loads(meta_path.read_text())
-            except json.JSONDecodeError:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 logger.warning("Corrupt course_meta.json for %s", cid)
         # Round 2 #3: per-course language fingerprint so the frontend dropdown
         # can show 🇨🇳 / 🇺🇸 / 🌐 — let the user see at a glance which language
@@ -1499,6 +1640,146 @@ async def chat(req: ChatRequest):
     return data
 
 
+@app.post(
+    "/api/vision-ask",
+    tags=["skills"],
+    summary="Ask AI about a screenshot or image (used by tablet overlay client)",
+)
+async def vision_ask(
+    image: UploadFile = File(...),
+    question: str = Form(
+        "Explain what is shown in this screenshot clearly and concisely. "
+        "If it is a problem, equation, or diagram, solve or walk through it step by step."
+    ),
+    course_id: str | None = Form(None),
+    backend: str | None = Form(None),
+):
+    raw = await image.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty image upload")
+    if len(raw) > 20 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Image too large (max 20 MB)")
+
+    mime = (image.content_type or "").split(";")[0].strip().lower()
+    if mime not in {"image/png", "image/jpeg", "image/webp", "image/gif"}:
+        mime = "image/jpeg" if raw[:2] == b"\xff\xd8" else "image/png"
+    b64 = base64.b64encode(raw).decode("ascii")
+    data_url = f"data:{mime};base64,{b64}"
+
+    # Resolve backend
+    chosen_id = backend if (backend and backend in orchestrator.router.backends) else None
+    llm = (
+        orchestrator.router.backends[chosen_id]
+        if chosen_id
+        else orchestrator.router.get_backend("qa")
+    )
+    if llm is None:
+        raise HTTPException(status_code=503, detail="No LLM backend configured")
+
+    system_prompt = (
+        "You are Study Agent, a helpful academic tutor assisting a student on a tablet. "
+        "Analyze the cropped screenshot carefully. Answer in the same language as the "
+        "screenshot/question (Chinese or English). Use clear markdown and step-by-step reasoning."
+    )
+    if course_id:
+        system_prompt += f" Active course context: {course_id}."
+
+    user_prompt = (question or "").strip() or (
+        "Explain what is shown in this screenshot clearly and concisely."
+    )
+
+    def _call_vision() -> str:
+        # OpenAI-compatible backend (chat completions or responses API)
+        if isinstance(llm, OpenAIBackend):
+            if getattr(llm, "_uses_responses", False):
+                resp = llm.client.responses.create(
+                    model=llm.model,
+                    instructions=system_prompt,
+                    input=[
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": user_prompt},
+                                {"type": "input_image", "image_url": data_url},
+                            ],
+                        }
+                    ],
+                )
+                text = getattr(resp, "output_text", None)
+                if text:
+                    return str(text)
+                parts = []
+                for item in getattr(resp, "output", []) or []:
+                    for c in getattr(item, "content", []) or []:
+                        if getattr(c, "text", None):
+                            parts.append(str(c.text))
+                return "\n".join(parts).strip()
+            else:
+                resp = llm.client.chat.completions.create(
+                    model=llm.model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": user_prompt},
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        },
+                    ],
+                )
+                return (resp.choices[0].message.content or "").strip()
+
+        # Anthropic Claude backend
+        if hasattr(llm, "client") and hasattr(llm.client, "messages"):
+            resp = llm.client.messages.create(
+                model=llm.model,
+                max_tokens=2048,
+                system=system_prompt,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": mime,
+                                    "data": b64,
+                                },
+                            },
+                            {"type": "text", "text": user_prompt},
+                        ],
+                    }
+                ],
+            )
+            return "".join(
+                getattr(block, "text", "") for block in (resp.content or [])
+            ).strip()
+
+        raise RuntimeError(f"Backend {getattr(llm, 'name', type(llm).__name__)} does not support vision")
+
+    try:
+        answer_raw = await asyncio.to_thread(_call_vision)
+    except Exception as exc:
+        logger.exception("vision_ask failed")
+        raise HTTPException(status_code=502, detail=f"Vision request failed: {exc}") from exc
+
+    answer = format_response(answer_raw or "No response returned from model.")
+    session_log.append(course_id, "vision_question", {
+        "question": user_prompt,
+        "answer": answer,
+        "backend": getattr(llm, "name", "unknown"),
+        "image_bytes": len(raw),
+    })
+    return {
+        "answer": answer,
+        "backend": getattr(llm, "name", "unknown"),
+        "model": getattr(llm, "model", ""),
+        "course_id": course_id,
+    }
+
+
 @app.post("/api/search", tags=["skills"], summary="Hybrid search across knowledge base")
 async def search(req: SearchRequest):
     results = kb.search(req.query, top_k=req.top_k, course_id=req.course_id)
@@ -1516,6 +1797,131 @@ async def search(req: SearchRequest):
             for r in results
         ]
     }
+
+
+_QUESTION_INBOX_LOCKS: dict[str, asyncio.Lock] = {}
+
+
+def _question_inbox_path(course_id: str) -> Path:
+    return config.ARTIFACTS_DIR / "courses" / course_id / "question_inbox.json"
+
+
+def _question_inbox_sync(course_id: str) -> dict[str, Any]:
+    """Refresh markers from the current chunk set and retain saved answers."""
+
+    return sync_question_inbox(kb.get_chunks(course_id), _question_inbox_path(course_id))
+
+
+async def _resolve_question_inbox(
+    course_id: str,
+    *,
+    question_ids: list[str] | None = None,
+    force: bool = False,
+    user_lang: str | None = None,
+    backend: str | None = None,
+) -> dict[str, Any]:
+    """Answer marked questions through the existing citation-aware QA skill.
+
+    Resolution is serial per course.  This keeps provider load modest and,
+    more importantly, lets us atomically save each answer as soon as it is
+    ready so a browser refresh or server stop loses at most the active item.
+    """
+
+    lock = _QUESTION_INBOX_LOCKS.setdefault(course_id, asyncio.Lock())
+    async with lock:
+        payload = _question_inbox_sync(course_id)
+        wanted = set(question_ids or [])
+        selected = [
+            row
+            for row in payload.get("questions", [])
+            if (not wanted or row.get("id") in wanted)
+            and (force or not row.get("answer"))
+        ]
+        graph_path = config.ARTIFACTS_DIR / "courses" / course_id / "knowledge_graph.json"
+        for row in selected:
+            try:
+                result = await orchestrator.skills["qa"].execute(
+                    {
+                        "question": row["question"],
+                        "course_filter": course_id,
+                        "top_k": 8,
+                        "checked_files": None,
+                        "user_lang": user_lang,
+                        "backend": backend,
+                        "persona": None,
+                        "active_source_file": row.get("source_file"),
+                        "history": None,
+                    }
+                )
+                if not result.success:
+                    raise RuntimeError(result.error or "qa skill failed")
+                data = dict(result.data)
+                answer = format_response(str(data.get("answer") or "").strip())
+                sources = list(data.get("sources") or [])
+                row["answer"] = answer
+                row["answer_sources"] = sources
+                row["connections"] = knowledge_connections(
+                    graph_path,
+                    question=row["question"],
+                    question_source=row,
+                    answer=answer,
+                    answer_sources=sources,
+                )
+                row["model"] = data.get("model")
+                row["path"] = data.get("path")
+                row["answered_at"] = int(time.time())
+                row["last_error"] = None
+                session_log.append(
+                    course_id,
+                    "note-question",
+                    {
+                        "question_id": row["id"],
+                        "source_file": row.get("source_file"),
+                        "path": row.get("path"),
+                    },
+                )
+            except Exception as exc:  # one bad marker must not stop the inbox
+                logger.warning(
+                    "question-inbox answer failed course=%s id=%s error=%s",
+                    course_id,
+                    row.get("id"),
+                    type(exc).__name__,
+                )
+                row["last_error"] = str(exc)[:500]
+            save_question_inbox(_question_inbox_path(course_id), payload)
+        return inbox_view(payload)
+
+
+@app.get(
+    "/api/question-inbox/{course_id}",
+    tags=["skills"],
+    summary="List ?questions discovered in uploaded course notes",
+)
+async def get_question_inbox(course_id: str):
+    course_id = _validate_course_id_path(course_id)
+    if course_id not in orchestrator.list_courses():
+        raise HTTPException(404, f"course not found: {course_id}")
+    return inbox_view(_question_inbox_sync(course_id))
+
+
+@app.post(
+    "/api/question-inbox/{course_id}/resolve",
+    tags=["skills"],
+    summary="Answer open note questions with citations and concept links",
+)
+async def resolve_question_inbox(course_id: str, req: QuestionInboxResolveRequest):
+    course_id = _validate_course_id_path(course_id)
+    if course_id not in orchestrator.list_courses():
+        raise HTTPException(404, f"course not found: {course_id}")
+    if req.backend and req.backend not in orchestrator.router.backends:
+        req.backend = None
+    return await _resolve_question_inbox(
+        course_id,
+        question_ids=req.question_ids,
+        force=req.force,
+        user_lang=req.user_lang,
+        backend=req.backend,
+    )
 
 
 @app.post("/api/notes", tags=["skills"], summary="Generate structured study notes")
@@ -1688,6 +2094,257 @@ async def exam_prep_reset(course_id: str):
     })
     if not result.success:
         _raise_exam_prep_error(result, "exam_prep_reset_failed")
+    return result.data
+
+
+# ── Daily Sprint (Passive 30-min/subject AI+Engineering practice) ─────
+
+
+def _raise_daily_practice_error(result, default: str) -> None:
+    msg = result.error or default
+    status = 400
+    if "not found" in msg.lower():
+        status = 404
+    elif "no llm router" in msg.lower() or "timeout" in msg.lower():
+        status = 503
+    raise HTTPException(status_code=status, detail=msg)
+
+
+@app.get("/api/daily-practice/overview", tags=["daily-practice"], summary="4-subject daily sprint overview and tomorrow reminders")
+async def daily_practice_overview(date: str | None = None):
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "overview",
+        "date": date,
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_overview_failed")
+    return result.data
+
+
+@app.put("/api/daily-practice/plan", tags=["daily-practice"], summary="Update subjects, daily minutes, and exam dates")
+async def daily_practice_update_plan(req: DailyPracticePlanUpdateRequest):
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "update_plan",
+        "courses": [c.model_dump() for c in req.courses],
+        "date": req.date,
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_plan_failed")
+    return result.data
+
+
+@app.get("/api/daily-practice/course/{course_id}", tags=["daily-practice"], summary="Inspect one subject's scope, mock bank, due redos, weaknesses, and daily session")
+async def daily_practice_get_course(course_id: str, date: str | None = None):
+    course_id = _validate_course_id_path(course_id)
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "get_course",
+        "course_id": course_id,
+        "date": date,
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_course_failed")
+    return result.data
+
+
+@app.post("/api/daily-practice/course/{course_id}/scope", tags=["daily-practice"], summary="Update exam scope and schedule settings for a subject")
+async def daily_practice_update_scope(course_id: str, req: DailyPracticeScopeRequest):
+    course_id = _validate_course_id_path(course_id)
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "update_scope",
+        "course_id": course_id,
+        "scope_text": req.scope_text,
+        "display_name": req.display_name,
+        "daily_minutes": req.daily_minutes,
+        "exam_date": req.exam_date,
+        "date": req.date,
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_scope_failed")
+    return result.data
+
+
+@app.post("/api/daily-practice/course/{course_id}/mock-problems", tags=["daily-practice"], summary="Add a mock/past-year big problem")
+async def daily_practice_add_mock(course_id: str, req: DailyPracticeMockAddRequest):
+    course_id = _validate_course_id_path(course_id)
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "add_mock_problem",
+        "course_id": course_id,
+        **req.model_dump(),
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_add_mock_failed")
+    return result.data
+
+
+@app.post("/api/daily-practice/course/{course_id}/mock-problems/parse", tags=["daily-practice"], summary="Parse pasted past-year/mock exam text into structured big problems")
+async def daily_practice_parse_mock(course_id: str, req: DailyPracticeMockParseRequest):
+    course_id = _validate_course_id_path(course_id)
+    backend = req.backend if (req.backend and req.backend in orchestrator.router.backends) else None
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "parse_mock_text",
+        "course_id": course_id,
+        "raw_text": req.raw_text,
+        "source": req.source,
+        "backend": backend,
+        "date": req.date,
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_parse_mock_failed")
+    return result.data
+
+
+@app.delete("/api/daily-practice/course/{course_id}/mock-problems/{problem_id}", tags=["daily-practice"], summary="Delete a mock big problem")
+async def daily_practice_delete_mock(course_id: str, problem_id: str, date: str | None = None):
+    course_id = _validate_course_id_path(course_id)
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "delete_mock_problem",
+        "course_id": course_id,
+        "problem_id": problem_id,
+        "date": date,
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_delete_mock_failed")
+    return result.data
+
+
+@app.post("/api/daily-practice/course/{course_id}/session/generate", tags=["daily-practice"], summary="Generate today's 30-min AI+engineering passive practice session")
+async def daily_practice_generate_session(course_id: str, req: DailyPracticeGenerateRequest):
+    course_id = _validate_course_id_path(course_id)
+    backend = req.backend if (req.backend and req.backend in orchestrator.router.backends) else None
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "generate_session",
+        "course_id": course_id,
+        "date": req.date,
+        "force": req.force,
+        "focus_topic": req.focus_topic,
+        "user_lang": req.user_lang or "zh",
+        "backend": backend,
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_generate_failed")
+    session_log.append(course_id, "generation", {"kind": "daily-practice-session"})
+    return result.data
+
+
+@app.post("/api/daily-practice/course/{course_id}/drill/submit", tags=["daily-practice"], summary="Submit a warmup or micro-drill answer; misses schedule tomorrow review")
+async def daily_practice_submit_drill(course_id: str, req: DailyPracticeDrillSubmitRequest):
+    course_id = _validate_course_id_path(course_id)
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "submit_drill",
+        "course_id": course_id,
+        **req.model_dump(),
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_drill_failed")
+    return result.data
+
+
+@app.post("/api/daily-practice/course/{course_id}/weakness", tags=["daily-practice"], summary="Flag a concept as not mastered so tomorrow updates in real time")
+async def daily_practice_flag_weakness(course_id: str, req: DailyPracticeWeaknessFlagRequest):
+    course_id = _validate_course_id_path(course_id)
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "flag_weakness",
+        "course_id": course_id,
+        **req.model_dump(),
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_weakness_failed")
+    return result.data
+
+
+@app.delete("/api/daily-practice/course/{course_id}/weakness/{weakness_id}", tags=["daily-practice"], summary="Mark a tracked weakness as mastered")
+async def daily_practice_resolve_weakness(course_id: str, weakness_id: str, date: str | None = None):
+    course_id = _validate_course_id_path(course_id)
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "resolve_weakness",
+        "course_id": course_id,
+        "weakness_id": weakness_id,
+        "date": date,
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_resolve_weakness_failed")
+    return result.data
+
+
+@app.post("/api/daily-practice/course/{course_id}/capstone", tags=["daily-practice"], summary="Reveal answer (schedules tomorrow redo), AI-grade attempt, or self-rate capstone big problem")
+async def daily_practice_capstone(course_id: str, req: DailyPracticeCapstoneActionRequest):
+    course_id = _validate_course_id_path(course_id)
+    backend = req.backend if (req.backend and req.backend in orchestrator.router.backends) else None
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "capstone_action",
+        "course_id": course_id,
+        "sub_action": req.sub_action,
+        "user_attempt": req.user_attempt,
+        "rating": req.rating,
+        "backend": backend,
+        "date": req.date,
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_capstone_failed")
+    return result.data
+
+
+@app.post("/api/daily-practice/course/{course_id}/redo", tags=["daily-practice"], summary="Submit, peek, or complete yesterday's scheduled redo big problem")
+async def daily_practice_redo(course_id: str, req: DailyPracticeRedoActionRequest):
+    course_id = _validate_course_id_path(course_id)
+    backend = req.backend if (req.backend and req.backend in orchestrator.router.backends) else None
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "redo_action",
+        "course_id": course_id,
+        "redo_id": req.redo_id,
+        "sub_action": req.sub_action,
+        "user_attempt": req.user_attempt,
+        "rating": req.rating,
+        "backend": backend,
+        "date": req.date,
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_redo_failed")
+    return result.data
+
+
+@app.post("/api/daily-practice/course/{course_id}/timer", tags=["daily-practice"], summary="Persist elapsed session timer or completion flag")
+async def daily_practice_timer(course_id: str, req: DailyPracticeTimerRequest):
+    course_id = _validate_course_id_path(course_id)
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "update_timer",
+        "course_id": course_id,
+        **req.model_dump(),
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_timer_failed")
+    return result.data
+
+
+@app.post("/api/daily-practice/sync-materials", tags=["daily-practice"], summary="Scan ./material/<subject> folders, keep latest versions, and sync KB + Daily Sprint")
+async def daily_practice_sync_materials(req: DailyPracticeSyncMaterialsRequest):
+    from nano_notebooklm.ingest.material_sync import sync_material_folders
+
+    report = await asyncio.to_thread(
+        sync_material_folders,
+        kb,
+        force=req.force,
+        build_vectors=req.build_vectors,
+    )
+    overview = await orchestrator.run_skill("daily_practice", {
+        "action": "overview",
+        "date": req.date,
+    })
+    if not overview.success:
+        _raise_daily_practice_error(overview, "daily_practice_overview_failed")
+    return {"report": report, "overview": overview.data}
+
+
+@app.post("/api/daily-practice/course/{course_id}/mastery", tags=["daily-practice"], summary="Update what the student currently knows (会) vs does not know (不会)")
+async def daily_practice_update_mastery(course_id: str, req: DailyPracticeMasteryRequest):
+    course_id = _validate_course_id_path(course_id)
+    result = await orchestrator.run_skill("daily_practice", {
+        "action": "update_mastery",
+        "course_id": course_id,
+        **req.model_dump(),
+    })
+    if not result.success:
+        _raise_daily_practice_error(result, "daily_practice_mastery_failed")
     return result.data
 
 
@@ -2478,10 +3135,10 @@ async def get_mindmap(course_id: str):
     # requests cannot both write knowledge_graph.json).
     if kg_path.exists():
         try:
-            data = json.loads(kg_path.read_text())
+            data = json.loads(kg_path.read_text(encoding="utf-8"))
             data = _overlay_user_edits(data, course_id)
             return _kg_to_mindmap(data, course_id)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError, OSError):
             logger.warning("Corrupt knowledge_graph.json for %s, regenerating", course_id)
 
     async with _edit_lock_for(course_id):
@@ -2490,10 +3147,10 @@ async def get_mindmap(course_id: str):
         # cache instead of duplicating extraction work.
         if kg_path.exists():
             try:
-                data = json.loads(kg_path.read_text())
+                data = json.loads(kg_path.read_text(encoding="utf-8"))
                 data = _overlay_user_edits(data, course_id)
                 return _kg_to_mindmap(data, course_id)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, UnicodeDecodeError, OSError):
                 logger.warning("Corrupt knowledge_graph.json for %s after race, regenerating", course_id)
 
         from nano_notebooklm.kg.extractor import extract_from_chunks
@@ -2520,7 +3177,7 @@ async def get_mindmap(course_id: str):
         kg.add_relations(relations)
         kg.save(kg_path)
 
-        data = json.loads(kg_path.read_text())
+        data = json.loads(kg_path.read_text(encoding="utf-8"))
         data = _overlay_user_edits(data, course_id)
         return _kg_to_mindmap(data, course_id)
 
@@ -3614,6 +4271,7 @@ async def upload_files(
     # ── Pre-stream: save files (errors short-circuit with HTTP 4xx) ──
     saved = 0
     saved_names: list[str] = []
+    saved_paths: list[Path] = []
     for f in files:
         if not f.filename:
             continue
@@ -3636,9 +4294,28 @@ async def upload_files(
             _check_zip_safety(dest, written)
         saved += 1
         saved_names.append(safe_name)
+        saved_paths.append(dest)
 
     if saved == 0:
         raise HTTPException(400, "No valid files saved")
+
+    # Mirror browser uploads into ./material/<folder>/ so local material/
+    # stays the single source of truth alongside manual folder drops.
+    try:
+        from nano_notebooklm.ingest.material_sync import mirror_uploaded_files_to_material
+
+        mirror_info = await asyncio.to_thread(
+            mirror_uploaded_files_to_material,
+            course_id,
+            saved_paths,
+        )
+        logger.info(
+            "Mirrored %d uploaded file(s) to %s",
+            len(mirror_info.get("mirrored_files", [])),
+            mirror_info.get("material_folder"),
+        )
+    except Exception:  # noqa: BLE001 — never block upload if material mirror fails
+        logger.warning("mirror_uploaded_files_to_material failed for %s", course_id, exc_info=True)
 
     # ── Pre-stream: best-effort pptx → pdf sidecar generation ──
     # Runs INSIDE the chunking stage from the user's perspective (the
@@ -4055,6 +4732,36 @@ async def _run_upload_pipeline(
                 }
                 state["status"] = "done"
                 state["ended_at"] = time.time()
+
+                # Study-agent workflow: lines beginning with `?` in the
+                # uploaded notes become a persisted question inbox.  Resolve
+                # them after the ordinary upload reaches its truthful terminal
+                # state so this extra convenience never holds the progress
+                # dialog open.  It is intentionally best-effort: provider
+                # failure leaves the questions visible and retryable in the UI.
+                auto_questions = os.environ.get(
+                    "NANO_NLM_AUTO_ANSWER_QUESTIONS", "1"
+                ).strip().lower() not in {"0", "false", "no", "off"}
+                if auto_questions:
+                    async def _answer_markers_after_upload() -> None:
+                        try:
+                            view = await _resolve_question_inbox(course_id)
+                            logger.info(
+                                "question-inbox auto course=%s total=%d answered=%d",
+                                course_id,
+                                view["counts"]["total"],
+                                view["counts"]["answered"],
+                            )
+                        except Exception:
+                            logger.warning(
+                                "question-inbox automatic resolution failed course=%s",
+                                course_id,
+                                exc_info=True,
+                            )
+
+                    _question_task = _asyncio.create_task(_answer_markers_after_upload())
+                    _UPLOAD_TASK_OBJECTS.add(_question_task)
+                    _question_task.add_done_callback(_UPLOAD_TASK_OBJECTS.discard)
             except Exception:
                 # fix-all v4 #A3: stable error code, no vendor leakage.
                 # fix-all v1 #A3: surface the actual failing stage.
@@ -4204,7 +4911,7 @@ async def get_mastery(course_id: str):
     if not mastery_path.exists():
         return {"mastery": {}, "weak_areas": []}
     try:
-        data = json.loads(mastery_path.read_text())
+        data = json.loads(mastery_path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         raise HTTPException(500, "Corrupt mastery.json")
     weak = sorted(
@@ -4403,6 +5110,10 @@ def _redact_provider_row(row: dict) -> dict:
         "api_key_ref": safe_ref,
         "api_key_configured": bool(resolved_key),
         "model": row.get("model"),
+        "wire_api": row.get("wire_api", "chat_completions"),
+        "http_headers": row.get("http_headers", {}),
+        "reasoning_effort": row.get("reasoning_effort", "medium"),
+        "disable_response_storage": bool(row.get("disable_response_storage", True)),
         "enabled": bool(row.get("enabled", True)),
     }
 
@@ -4633,6 +5344,10 @@ class ProviderUpsertRequest(BaseModel):
     base_url: str | None = Field(None, max_length=512)
     api_key_ref: str | None = Field(None, min_length=1, max_length=512)
     model: str = Field(..., min_length=1, max_length=200)
+    wire_api: Literal["chat_completions", "responses"] | None = None
+    http_headers: dict[str, str] | None = None
+    reasoning_effort: Literal["none", "low", "medium", "high", "xhigh"] | None = None
+    disable_response_storage: bool | None = None
     enabled: bool = True
     model_config = {"extra": "forbid"}
 
@@ -4707,6 +5422,20 @@ async def upsert_provider(provider_id: str, req: ProviderUpsertRequest):
             "base_url": req.base_url,
             "api_key_ref": resolved_api_key_ref,
             "model": req.model,
+            "wire_api": req.wire_api if req.wire_api is not None else (
+                existing.get("wire_api", "chat_completions") if is_update else "chat_completions"
+            ),
+            "http_headers": req.http_headers if req.http_headers is not None else (
+                existing.get("http_headers", {}) if is_update else {}
+            ),
+            "reasoning_effort": req.reasoning_effort if req.reasoning_effort is not None else (
+                existing.get("reasoning_effort", "medium") if is_update else "medium"
+            ),
+            "disable_response_storage": (
+                req.disable_response_storage
+                if req.disable_response_storage is not None
+                else existing.get("disable_response_storage", True) if is_update else True
+            ),
             "enabled": req.enabled,
         }
         ok, err = config._validate_provider_dict(row)
@@ -4780,13 +5509,13 @@ async def delete_provider(provider_id: str):
           summary="Ping an LLM provider with a 1-token probe")
 async def test_provider(provider_id: str):
     """Build a transient backend from the saved row and run a 5-token
-    `ping` completion with a 5s wall-clock cap. The transient instance
+    `ping` completion with a 45s wall-clock cap. The transient instance
     is GC'd at the end of the request — no side effect on
     `router.backends`, so this endpoint is safe to call against a row
     the user is still drafting.
 
     fix-all v1 H2: the transient instance is constructed with
-    http_timeout=5.0 so the SDK's underlying httpx client aborts at the
+    http_timeout=45.0 so the SDK's underlying httpx client aborts at the
     same boundary as our asyncio.wait_for. Without this, asyncio.wait_for
     would cancel the awaitable while the sync executor thread kept
     running until OPENAI_HTTP_TIMEOUT_SECONDS (default 600s), pinning
@@ -4805,17 +5534,17 @@ async def test_provider(provider_id: str):
     row = next((r for r in data.get("providers", []) if r.get("id") == provider_id), None)
     if row is None:
         raise HTTPException(404, f"provider {provider_id!r} not found")
-    inst, reason = router._build_backend(row, http_timeout=5.0)
+    inst, reason = router._build_backend(row, http_timeout=45.0)
     if inst is None:
         return {"ok": False, "error_type": "build_failed", "reason": reason}
     start = time.time()
     try:
         resp = await asyncio.wait_for(
             inst.complete("ping", max_tokens=5, temperature=0.0),
-            timeout=5.0,
+            timeout=45.0,
         )
     except asyncio.TimeoutError:
-        return {"ok": False, "error_type": "TimeoutError", "latency_ms": 5000}
+        return {"ok": False, "error_type": "TimeoutError", "latency_ms": 45000}
     except Exception as exc:  # noqa: BLE001 — surface upstream errors as data
         return {
             "ok": False,
