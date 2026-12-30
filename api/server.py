@@ -1688,14 +1688,17 @@ async def vision_ask(
         "Explain what is shown in this screenshot clearly and concisely."
     )
 
+    vision_model = os.getenv("VISION_ASK_MODEL", "gpt-6.2-sol").strip() or getattr(llm, "model", "")
+    vision_effort = os.getenv("VISION_ASK_REASONING_EFFORT", "high").strip().lower() or "high"
+
     def _call_vision() -> str:
         # OpenAI-compatible backend (chat completions or responses API)
         if isinstance(llm, OpenAIBackend):
             if getattr(llm, "_uses_responses", False):
-                resp = llm.client.responses.create(
-                    model=llm.model,
-                    instructions=system_prompt,
-                    input=[
+                kwargs: dict[str, Any] = {
+                    "model": vision_model,
+                    "instructions": system_prompt,
+                    "input": [
                         {
                             "role": "user",
                             "content": [
@@ -1704,7 +1707,12 @@ async def vision_ask(
                             ],
                         }
                     ],
-                )
+                }
+                if vision_effort in {"low", "medium", "high", "xhigh"}:
+                    kwargs["reasoning"] = {"effort": vision_effort}
+                if getattr(llm, "disable_response_storage", True):
+                    kwargs["store"] = False
+                resp = llm.client.responses.create(**kwargs)
                 text = getattr(resp, "output_text", None)
                 if text:
                     return str(text)
@@ -1775,7 +1783,7 @@ async def vision_ask(
     return {
         "answer": answer,
         "backend": getattr(llm, "name", "unknown"),
-        "model": getattr(llm, "model", ""),
+        "model": f"{vision_model} ({vision_effort})" if getattr(llm, "_uses_responses", False) else getattr(llm, "model", ""),
         "course_id": course_id,
     }
 

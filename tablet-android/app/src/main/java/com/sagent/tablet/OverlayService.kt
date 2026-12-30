@@ -75,7 +75,16 @@ class OverlayService : Service() {
         if (resultCode == Activity.RESULT_OK && resultData != null) {
             val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             mediaProjection?.stop()
-            mediaProjection = mgr.getMediaProjection(resultCode, resultData)
+            val proj = mgr.getMediaProjection(resultCode, resultData)
+            proj?.registerCallback(
+                object : MediaProjection.Callback() {
+                    override fun onStop() {
+                        mediaProjection = null
+                    }
+                },
+                mainHandler,
+            )
+            mediaProjection = proj
             showFloatingAskButton()
         } else {
             Toast.makeText(this, "Screen capture permission required", Toast.LENGTH_SHORT).show()
@@ -198,14 +207,33 @@ class OverlayService : Service() {
         val height = metrics.heightPixels
         val density = metrics.densityDpi
 
-        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
         var virtualDisplay: VirtualDisplay? = null
 
         var delivered = false
+        var frameCount = 0
+        var lastBitmap: Bitmap? = null
+
+        fun finishWith(bmp: Bitmap?) {
+            if (delivered) return
+            delivered = true
+            virtualDisplay?.release()
+            reader.close()
+            mainHandler.post { onCaptured(bmp) }
+        }
+
+        val timeoutRunnable = Runnable {
+            if (!delivered) {
+                finishWith(lastBitmap)
+                lastBitmap = null
+            }
+        }
+        mainHandler.postDelayed(timeoutRunnable, 1500)
+
         reader.setOnImageAvailableListener({ ir ->
             if (delivered) return@setOnImageAvailableListener
             val image = ir.acquireLatestImage() ?: return@setOnImageAvailableListener
-            delivered = true
+            frameCount++
             try {
                 val plane = image.planes[0]
                 val buffer = plane.buffer
@@ -220,13 +248,24 @@ class OverlayService : Service() {
                 full.copyPixelsFromBuffer(buffer)
                 val clean = Bitmap.createBitmap(full, 0, 0, width, height)
                 full.recycle()
-                mainHandler.post { onCaptured(clean) }
+
+                // First 1-2 frames from MediaProjection are often blank/black on tablets
+                if (isAllBlack(clean) && frameCount < 10) {
+                    lastBitmap?.recycle()
+                    lastBitmap = clean
+                } else {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    lastBitmap?.recycle()
+                    lastBitmap = null
+                    finishWith(clean)
+                }
             } catch (_: Exception) {
-                mainHandler.post { onCaptured(null) }
+                mainHandler.removeCallbacks(timeoutRunnable)
+                lastBitmap?.recycle()
+                lastBitmap = null
+                finishWith(null)
             } finally {
                 image.close()
-                virtualDisplay?.release()
-                reader.close()
             }
         }, mainHandler)
 
@@ -240,6 +279,22 @@ class OverlayService : Service() {
             null,
             mainHandler,
         )
+    }
+
+    private fun isAllBlack(bmp: Bitmap): Boolean {
+        val stepX = (bmp.width / 12).coerceAtLeast(1)
+        val stepY = (bmp.height / 12).coerceAtLeast(1)
+        var y = stepY / 2
+        while (y < bmp.height) {
+            var x = stepX / 2
+            while (x < bmp.width) {
+                val px = bmp.getPixel(x, y)
+                if ((px and 0x00FFFFFF) != 0) return false
+                x += stepX
+            }
+            y += stepY
+        }
+        return true
     }
 
     private fun showCropOverlay(screenshot: Bitmap) {
